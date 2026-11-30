@@ -23,6 +23,13 @@ if ($args.Count -ge 1 -and $args[0]) {
     $BRANCH = "main"
 }
 
+# Make sure older versions of PowerShell are configured to allow TLS 1.2
+# OSVersion needs to be considered to prevent downgrading stronger SystemDefault on newer versions of Windows Server
+$commonSecurityProtocols = [Net.SecurityProtocolType]::Tls12
+if ([System.Environment]::OSVersion.Version.Build -lt 17763 -and [Net.ServicePointManager]::SecurityProtocol -lt $commonSecurityProtocols) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor $commonSecurityProtocols
+}
+
 # Check if the branch exists in the remote repository
 $branchCheckUrl = "https://raw.githubusercontent.com/hetrixtools/agent-windows/$BRANCH/hetrixtools_agent.ps1"
 try {
@@ -48,13 +55,6 @@ if (-not $isAdmin) {
     exit 1
 }
 
-# Make sure older versions of PowerShell are configured to allow TLS 1.2
-# OSVersion needs to be considered to prevent downgrading stronger SystemDefault on newer versions of Windows Server
-$commonSecurityProtocols = [Net.SecurityProtocolType]::Tls12
-if ([System.Environment]::OSVersion.Version.Build -lt 17763 -and [Net.ServicePointManager]::SecurityProtocol -lt $commonSecurityProtocols) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor $commonSecurityProtocols
-}
-
 # Installation folder
 $folderPath = "C:\Program Files\HetrixTools"
 # Check if the folder exists
@@ -73,13 +73,16 @@ if (-not (Test-Path $ConfigFile)) {
 # Function to parse the configuration file
 function Get-ConfigValue {
     param (
-        [string]$Key
+        [string]$Key,
+        [switch]$Optional
     )
     
     # Read the file and find the line containing the key
     $line = Get-Content $ConfigFile | Where-Object { $_ -match "^$Key=" }
     if ($line) {
-        return $line.Split('=')[1].Trim().Trim('"', "'")
+        return $line.Split('=', 2)[1].Trim().Trim('"', "'")
+    } elseif ($Optional.IsPresent) {
+        return $null
     } else {
         exit 1
     }
@@ -110,6 +113,10 @@ $NetworkInterfaces = Get-ConfigValue -Key "NetworkInterfaces"
 $CheckServices = Get-ConfigValue -Key "CheckServices"
 $CheckDriveHealth = Get-ConfigValue -Key "CheckDriveHealth"
 $DEBUG = Get-ConfigValue -Key "DEBUG"
+$ConnectionPorts = Get-ConfigValue -Key "ConnectionPorts" -Optional
+$OutgoingPings = Get-ConfigValue -Key "OutgoingPings" -Optional
+$OutgoingPingsCount = Get-ConfigValue -Key "OutgoingPingsCount" -Optional
+$CustomVars = Get-ConfigValue -Key "CustomVars" -Optional
 
 # Download the agent
 $wc = New-Object System.Net.WebClient
@@ -153,6 +160,18 @@ $configLines = Update-ConfigLine -lines $configLines -key "NetworkInterfaces" -v
 $configLines = Update-ConfigLine -lines $configLines -key "CheckServices" -value $CheckServices -quoteValue $true
 $configLines = Update-ConfigLine -lines $configLines -key "CheckDriveHealth" -value $CheckDriveHealth
 $configLines = Update-ConfigLine -lines $configLines -key "DEBUG" -value $DEBUG
+if ($null -ne $ConnectionPorts) {
+    $configLines = Update-ConfigLine -lines $configLines -key "ConnectionPorts" -value $ConnectionPorts
+}
+if ($null -ne $OutgoingPings) {
+    $configLines = Update-ConfigLine -lines $configLines -key "OutgoingPings" -value $OutgoingPings -quoteValue $true
+}
+if ($null -ne $OutgoingPingsCount) {
+    $configLines = Update-ConfigLine -lines $configLines -key "OutgoingPingsCount" -value $OutgoingPingsCount
+}
+if ($null -ne $CustomVars) {
+    $configLines = Update-ConfigLine -lines $configLines -key "CustomVars" -value $CustomVars
+}
 
 # Write back to file once
 Set-Content "$folderPath\hetrixtools.cfg" $configLines

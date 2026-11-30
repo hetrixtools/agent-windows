@@ -4,6 +4,11 @@ Documentation available here: https://docs.hetrixtools.com/category/server-monit
 
 ### Changelog
 
+#### Version 2.2.0: 
+- Added support for Custom Variables: https://docs.hetrixtools.com/server-agent-custom-variables/
+- The `update.ps1` script now keeps the `ConnectionPorts` and `OutgoingPings` settings.
+- Fixed the `update.ps1` script failing on Windows Server 2016 and older.
+
 #### Version 2.1.2: 
 - Added the OutgoingPing feature.
 
