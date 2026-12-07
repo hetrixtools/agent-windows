@@ -20,7 +20,7 @@
 $ScriptPath = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # Agent Version (do not change)
-$Version = "2.1.2"
+$Version = "2.2.0"
 
 # Load configuration file
 $ConfigFile = "$ScriptPath\hetrixtools.cfg"
@@ -336,6 +336,38 @@ function Get-PortConnectionSample {
     return $result
 }
 
+# Function to get the Custom Variables file path (inside the agent folder only)
+function Get-CustomVarsPath {
+    param (
+        [string]$FileName
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($FileName) -or [System.IO.Path]::IsPathRooted($FileName)) {
+            return $null
+        }
+        $baseDir = [System.IO.Path]::GetFullPath($ScriptPath).TrimEnd('\')
+        $filePath = [System.IO.Path]::GetFullPath((Join-Path $baseDir $FileName))
+        if (-not $filePath.StartsWith("$baseDir\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $null
+        }
+        if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+            return $null
+        }
+        # Links are not followed
+        $item = $filePath
+        while ($item.Length -gt $baseDir.Length) {
+            if ((Get-Item -LiteralPath $item -Force -ErrorAction Stop).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                return $null
+            }
+            $item = [System.IO.Path]::GetDirectoryName($item)
+        }
+        return $filePath
+    } catch {
+        return $null
+    }
+}
+
 # Configs
 $SID = Get-ConfigValue -Key "SID" -Required
 $CollectEveryXSeconds = Get-ConfigValue -Key "CollectEveryXSeconds" -DefaultValue "3"
@@ -343,6 +375,7 @@ $NetworkInterfaces = Get-ConfigValue -Key "NetworkInterfaces" -DefaultValue ""
 $CheckServices = Get-ConfigValue -Key "CheckServices" -DefaultValue ""
 $ConnectionPorts = Get-ConfigValue -Key "ConnectionPorts" -DefaultValue ""
 $CheckDriveHealth = Get-ConfigValue -Key "CheckDriveHealth" -DefaultValue "0"
+$CustomVars = Get-ConfigValue -Key "CustomVars" -DefaultValue "custom_variables.json"
 $OutgoingPings = Get-ConfigValue -Key "OutgoingPings" -DefaultValue ""
 $OutgoingPingsCount = Get-ConfigValue -Key "OutgoingPingsCount" -DefaultValue "20"
 $DEBUG = Get-ConfigValue -Key "DEBUG" -DefaultValue "0"
@@ -933,6 +966,20 @@ if (-not [string]::IsNullOrEmpty($OutgoingPings)) {
 }
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') OPING: $OPING"}
 
+# Custom Variables
+$CV = ""
+$CustomVarsPath = Get-CustomVarsPath -FileName $CustomVars
+if ($CustomVarsPath) {
+    try {
+        if (([System.IO.FileInfo]$CustomVarsPath).Length -le 262144) {
+            $CV = Encode-Base64 -InputString ([System.IO.File]::ReadAllText($CustomVarsPath))
+        }
+    } catch {
+        if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Failed to read Custom Variables: $($_.Exception.Message)"}
+    }
+}
+if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CV: $CV"}
+
 # Create a custom object with all the data
 $Data = [PSCustomObject]@{
     version = $Version
@@ -960,6 +1007,7 @@ $Data = [PSCustomObject]@{
     ipv6 = $IPv6
     conn = $CONN
     serv = $SRVCS
+    cust = $CV
     oping = $OPING
     dh = $DH
 }
