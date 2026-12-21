@@ -4,6 +4,13 @@ Documentation available here: https://docs.hetrixtools.com/category/server-monit
 
 ### Changelog
 
+#### Version 2.2.1: 
+- Lowered the agent's own CPU and memory usage.
+- Improved CPU and disk time sample collection.
+- Fixed port connection monitoring on Windows Server 2012 R2.
+- Fixed outgoing ping results that were sometimes missing.
+- Fixed network usage counted twice on Azure VMs with Accelerated Networking.
+
 #### Version 2.2.0: 
 - Added support for Custom Variables: https://docs.hetrixtools.com/server-agent-custom-variables/
 - The `update.ps1` script now keeps the `ConnectionPorts` and `OutgoingPings` settings.

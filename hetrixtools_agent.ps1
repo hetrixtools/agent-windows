@@ -20,7 +20,7 @@
 $ScriptPath = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # Agent Version (do not change)
-$Version = "2.2.0"
+$Version = "2.2.1"
 
 # Load configuration file
 $ConfigFile = "$ScriptPath\hetrixtools.cfg"
@@ -30,6 +30,9 @@ $debugLog = "$ScriptPath\debug.log"
 
 # Script start time
 $ScriptStartTime = Get-Date -Format '[yyyy-MM-dd HH:mm:ss]'
+
+# Read the configuration file
+$ConfigLines = @(Get-Content $ConfigFile)
 
 # Function to parse the configuration file
 function Get-ConfigValue {
@@ -41,7 +44,7 @@ function Get-ConfigValue {
     )
     
     # Match the key at the start of the line while allowing optional whitespace around '='
-    $line = Get-Content $ConfigFile | Where-Object { $_ -match "^\s*$Key\s*=" }
+    $line = $ConfigLines | Where-Object { $_ -match "^\s*$Key\s*=" }
     if ($line) {
         $parts = $line.Split('=', 2)
         if ($parts.Count -gt 1) {
@@ -102,89 +105,114 @@ function Check-ProcessOrService {
     }
 }
 
-function Get-PerflibCounterNames {
-    param (
-        [int[]]$Ids
+# Calculate a counter value between two samples
+function Get-CounterValue {
+    param(
+        $First,
+        $Last
     )
 
-    $perflibBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib'
-    $allKeys = Get-ChildItem -Path $perflibBase |
-        Where-Object { $_.PSChildName -match '^(?:[0-9a-fA-F]{3,4}|CurrentLanguage)$' } |
-        Select-Object -ExpandProperty PSChildName
-
-    $preferred = @($allKeys | Where-Object { $_ -ne '009' })
-
-    if ($preferred.Count -gt 1 -and $preferred -contains 'CurrentLanguage') {
-        $activeLcid = 'CurrentLanguage'
-    } elseif ($preferred.Count -gt 0) {
-        $activeLcid = $preferred[0]
-    } elseif ($allKeys -contains '009') {
-        $activeLcid = '009'
-    } else {
-        if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') No valid Perflib subkeys found."}
-        Write-Warning "No valid Perflib subkeys found."
-        return @{}
-    }
-
-    $counterPath = Join-Path $perflibBase $activeLcid
     try {
-        $counters = (Get-ItemProperty -Path $counterPath -Name Counter).Counter
+        $value = [double][System.Diagnostics.CounterSample]::Calculate($First, $Last)
+        if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -lt 0) {
+            return 0
+        }
+        return [math]::Round($value, 2)
     } catch {
-        if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Could not read Counter from $counterPath"}
-        Write-Warning "Could not read Counter from $counterPath"
-        return @{}
+        return 0
     }
-
-    $result = @{}
-
-    foreach ($id in $Ids) {
-        for ($i = 0; $i -lt $counters.Length; $i += 2) {
-            if ($counters[$i] -eq $id.ToString()) {
-                $result[$id] = $counters[$i + 1]
-                break
-            }
-        }
-
-        if (-not $result.ContainsKey($id)) {
-            $result[$id] = $null
-        }
-    }
-
-    return $result
 }
 
-function Wait-ForJobOutput {
+# Get the name of a drive status code
+function Get-DriveStatusName {
     param(
-        [System.Management.Automation.Job]$Job,
-        [int]$TimeoutSeconds = 10
+        [hashtable]$Names,
+        $Code,
+        [string]$DefaultName
     )
 
-    $elapsed = 0
-    while ($elapsed -lt $TimeoutSeconds) {
-        $result = Receive-Job -Job $Job
-        if ($result) {
-            return ,$result
+    if ($Code -ne $null -and $Names.ContainsKey([int]$Code)) {
+        return $Names[[int]$Code]
+    }
+    return $DefaultName
+}
+
+# Get the MAC addresses of a network adapter
+function Get-AdapterMacs {
+    param(
+        $Adapter
+    )
+
+    $macs = @()
+    foreach ($address in @($Adapter.PermanentAddress) + @($Adapter.NetworkAddresses)) {
+        $mac = ("$address" -replace '[^0-9A-Fa-f]', '').ToUpper()
+        if ($mac.Length -eq 12 -and $mac -ne '000000000000') {
+            $macs += $mac
         }
-        Start-Sleep -Milliseconds 200
-        $elapsed += 0.2
+    }
+    return $macs
+}
+
+# Get the active network adapters to monitor by default
+function Get-ActiveNetworkInterfaces {
+    param(
+        $Adapters
+    )
+
+    $active = @($Adapters | Where-Object { $_.InterfaceOperationalStatus -eq 1 -and -not $_.Hidden })
+
+    # Skip adapters that share their MAC address with a Hyper-V network adapter (accelerated networking)
+    $hyperVMacs = @{}
+    foreach ($adapter in ($active | Where-Object { $_.DriverName -match 'netvsc\w*\.sys$' })) {
+        foreach ($mac in (Get-AdapterMacs -Adapter $adapter)) {
+            $hyperVMacs[$mac] = $true
+        }
     }
 
-    return $null
+    $names = @()
+    foreach ($adapter in $active) {
+        $skip = $false
+        if ($adapter.DriverName -notmatch 'netvsc\w*\.sys$') {
+            foreach ($mac in (Get-AdapterMacs -Adapter $adapter)) {
+                if ($hyperVMacs.ContainsKey($mac)) {
+                    $skip = $true
+                }
+            }
+        }
+        if (-not $skip) {
+            $names += $adapter.Name
+        }
+    }
+    return $names
+}
+
+# Retrieve current byte counters for all network adapters
+function Get-NicStatistics {
+    $stats = @{}
+    try {
+        foreach ($stat in (Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetAdapterStatisticsSettingData -ErrorAction Stop)) {
+            $stats[$stat.Name] = $stat
+        }
+    } catch {
+    }
+    return $stats
 }
 
 # Retrieve current byte counters for a network adapter, trying multiple
-# providers when Get-NetAdapterStatistics is unavailable.
+# providers when the adapter statistics are unavailable.
 function Get-NicBytes {
     param(
         [Parameter(Mandatory)][string]$Name
     )
 
     try {
-        $stat = Get-NetAdapterStatistics -Name $Name -ErrorAction Stop
+        $stat = $NicStatistics[$Name]
+        if ($stat -eq $null) { throw "No statistics" }
         return [pscustomobject]@{ RX = [int64]$stat.ReceivedBytes; TX = [int64]$stat.SentBytes }
     } catch {
         try {
-            $nic = Get-NetAdapter -Name $Name -ErrorAction Stop
+            $nic = $NetAdapters | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+            if ($nic -eq $null) { throw "No adapter" }
             $normTarget = ($nic.InterfaceDescription -replace '[^A-Za-z0-9]', '').ToUpper()
             $raw = Get-CimInstance -ClassName Win32_PerfRawData_Tcpip_NetworkInterface |
                 Where-Object {
@@ -246,14 +274,13 @@ function Get-ListeningPorts {
         [int]$MaxPorts = 30
     )
 
-    $ports = [System.Collections.Generic.HashSet[int]]::new()
+    $ports = New-Object 'System.Collections.Generic.HashSet[int]'
 
     try {
-        $listeners = Get-NetTCPConnection -State Listen -WarningAction SilentlyContinue
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
         foreach ($listener in $listeners) {
-            if ($listener.LocalPort -eq $null) { continue }
-            if (-not (Test-IsNonLoopbackAddress -Address $listener.LocalAddress)) { continue }
-            [void]$ports.Add([int]$listener.LocalPort)
+            if (-not (Test-IsNonLoopbackAddress -Address $listener.Address.ToString())) { continue }
+            [void]$ports.Add([int]$listener.Port)
         }
     } catch {
         try {
@@ -300,18 +327,18 @@ function Get-PortConnectionSample {
         $result["$port"] = 0
     }
 
-    $targetSet = [System.Collections.Generic.HashSet[int]]::new()
+    $targetSet = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($port in $Ports) {
         [void]$targetSet.Add($port)
     }
 
     try {
-        $connections = Get-NetTCPConnection -State Established -WarningAction SilentlyContinue
+        $connections = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpConnections()
         foreach ($conn in $connections) {
-            if ($conn.LocalPort -eq $null) { continue }
-            $localPort = [int]$conn.LocalPort
+            if ($conn.State -ne [System.Net.NetworkInformation.TcpState]::Established) { continue }
+            $localPort = [int]$conn.LocalEndPoint.Port
             if (-not $targetSet.Contains($localPort)) { continue }
-            if (-not (Test-IsNonLoopbackAddress -Address $conn.LocalAddress)) { continue }
+            if (-not (Test-IsNonLoopbackAddress -Address $conn.LocalEndPoint.Address.ToString())) { continue }
             $key = "$localPort"
             $result[$key]++
         }
@@ -379,7 +406,7 @@ $CustomVars = Get-ConfigValue -Key "CustomVars" -DefaultValue "custom_variables.
 $OutgoingPings = Get-ConfigValue -Key "OutgoingPings" -DefaultValue ""
 $OutgoingPingsCount = Get-ConfigValue -Key "OutgoingPingsCount" -DefaultValue "20"
 $DEBUG = Get-ConfigValue -Key "DEBUG" -DefaultValue "0"
-$PingJobs = @()
+$PingProcesses = @()
 
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Starting HetrixTools Agent v$Version"}
 
@@ -414,79 +441,8 @@ if ((Get-Date).Hour -eq 0 -and (Get-Date).Minute -eq 0) {
 if (-not [string]::IsNullOrEmpty($OutgoingPings)) {
     if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') OutgoingPings: $OutgoingPings"}
 
-    $pingJobScript = {
-        param(
-            [string]$TargetName,
-            [string]$PingTarget,
-            [string]$OutgoingPingsCount,
-            [string]$ScriptPath,
-            [string]$Debug,
-            [string]$DebugLog,
-            [string]$ScriptStartTime
-        )
-
-        function Write-PingDebug {
-            param([string]$Message)
-            if ($Debug -eq "1") {
-                Add-Content -Path $DebugLog -Value "$ScriptStartTime-$((Get-Date -Format '[yyyy-MM-dd HH:mm:ss]')) $Message"
-            }
-        }
-
-        if ($TargetName -notmatch '^[A-Za-z0-9._-]+$') { Write-PingDebug "Invalid PING target name value"; return }
-        if ($PingTarget -notmatch '^[A-Za-z0-9.:_-]+$') { Write-PingDebug "Invalid PING target value"; return }
-        if ($OutgoingPingsCount -notmatch '^\d+$') { Write-PingDebug "Invalid PING count value"; return }
-        $count = [int]$OutgoingPingsCount
-        if ($count -lt 10 -or $count -gt 40) { Write-PingDebug "Invalid PING count value"; return }
-
-        $pingExe = Join-Path $env:SystemRoot 'System32\ping.exe'
-        if (-not (Test-Path $pingExe)) { $pingExe = 'ping.exe' }
-        Write-PingDebug "PING_CMD: $pingExe $PingTarget -n $count -w 1000"
-        $pingOutput = & $pingExe $PingTarget -n $count -w 1000 2>&1
-        $pingExitCode = $LASTEXITCODE
-        Write-PingDebug "PING_EXIT: $pingExitCode"
-
-        if ($Debug -eq "1") {
-            $pingOutputText = if ($pingOutput) { $pingOutput -join "`n" } else { "" }
-            Add-Content -Path $DebugLog -Value "$ScriptStartTime-$((Get-Date -Format '[yyyy-MM-dd HH:mm:ss]')) PING_OUTPUT:`n$pingOutputText"
-        }
-
-        $packetLoss = $null
-        if ($pingOutput) {
-            foreach ($line in $pingOutput) {
-                if ($line -match '\((\d+)%') {
-                    $packetLoss = $matches[1]
-                    break
-                }
-            }
-        }
-        if ([string]::IsNullOrEmpty($packetLoss)) { Write-PingDebug "Unable to extract packet loss"; return }
-
-        $avgRtt = 0
-        if ($pingOutput) {
-            foreach ($line in $pingOutput) {
-                if ($line -match 'Average\s*=\s*(\d+)ms') {
-                    $avgRtt = [int]$matches[1] * 1000
-                    break
-                }
-            }
-        }
-
-        Write-PingDebug "PACKET_LOSS: $packetLoss"
-        Write-PingDebug "AVG_RTT: $avgRtt"
-
-        $pingLine = "$TargetName,$PingTarget,$packetLoss,$avgRtt;"
-        $pingFile = Join-Path $ScriptPath 'ping.txt'
-        $written = $false
-        for ($i = 0; $i -lt 5 -and -not $written; $i++) {
-            try {
-                Add-Content -Path $pingFile -Value $pingLine
-                $written = $true
-            } catch {
-                Start-Sleep -Milliseconds 100
-            }
-        }
-        if (-not $written) { Write-PingDebug "Failed to append ping result to ping.txt" }
-    }
+    $pingExe = Join-Path $env:SystemRoot 'System32\ping.exe'
+    if (-not (Test-Path $pingExe)) { $pingExe = 'ping.exe' }
 
     $OutgoingPingsArray = $OutgoingPings -split '\|'
     foreach ($entry in $OutgoingPingsArray) {
@@ -496,22 +452,34 @@ if (-not [string]::IsNullOrEmpty($OutgoingPings)) {
         $targetName = $parts[0].Trim()
         $pingTarget = $parts[1].Trim()
         if ([string]::IsNullOrWhiteSpace($targetName) -or [string]::IsNullOrWhiteSpace($pingTarget)) { continue }
+        $pingCount = 0
+        if ($OutgoingPingsCount -match '^\d+$') { $pingCount = [int]$OutgoingPingsCount }
+        if ($targetName -notmatch '^[A-Za-z0-9._-]+$' -or $pingTarget -notmatch '^[A-Za-z0-9.:_-]+$' -or $pingCount -lt 10 -or $pingCount -gt 40) {
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Invalid PING target or count value: $entry"}
+            continue
+        }
         try {
-            $job = Start-Job -ScriptBlock $pingJobScript -ArgumentList $targetName, $pingTarget, $OutgoingPingsCount, $ScriptPath, $DEBUG, $debugLog, $ScriptStartTime
-            $PingJobs += $job
-            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Started PING job ID $($job.Id) for $targetName ($pingTarget)"}
+            $pingInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $pingInfo.FileName = $pingExe
+            $pingInfo.Arguments = "$pingTarget -n $pingCount -w 1000"
+            $pingInfo.UseShellExecute = $false
+            $pingInfo.RedirectStandardOutput = $true
+            $pingProcess = [System.Diagnostics.Process]::Start($pingInfo)
+            $PingProcesses += [pscustomobject]@{ Name = $targetName; Target = $pingTarget; Process = $pingProcess; Output = $pingProcess.StandardOutput.ReadToEndAsync() }
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Started PING process ID $($pingProcess.Id) for $targetName ($pingTarget)"}
         } catch {
-            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Failed to start PING job for $targetName ($pingTarget): $($_.Exception.Message)"}
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Failed to start PING process for $targetName ($pingTarget): $($_.Exception.Message)"}
         }
     }
 }
 
-# Get CounterNames
-$CounterNames = Get-PerflibCounterNames -Ids @(238, 6, 234, 200)
-if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CounterName: $($CounterNames[238])"}
-if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CounterName: $($CounterNames[6])"}
-if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CounterName: $($CounterNames[234])"}
-if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CounterName: $($CounterNames[200])"}
+# Network adapters
+$NetAdapters = @()
+try {
+    $NetAdapters = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetAdapter -ErrorAction Stop)
+} catch {
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Network adapters error: $($_.Exception.Message)"}
+}
 
 # Network interfaces
 if (-not [string]::IsNullOrEmpty($NetworkInterfaces)) {
@@ -519,11 +487,7 @@ if (-not [string]::IsNullOrEmpty($NetworkInterfaces)) {
     $NetworkInterfacesArray = $NetworkInterfaces -split ','
 } else {
     # Automatically detect the network interfaces
-    $NetworkInterfacesArray = @()
-    $activeInterfaces = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }
-    foreach ($interface in $activeInterfaces) {
-        $NetworkInterfacesArray += $interface.Name
-    }
+    $NetworkInterfacesArray = @(Get-ActiveNetworkInterfaces -Adapters $NetAdapters)
 }
 
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Network Interfaces: $($NetworkInterfacesArray -join ', ')"}
@@ -563,6 +527,7 @@ if ($ConnectionPortsArray.Count -gt 0) {
 # Initial network usage
 $aRX = @{}
 $aTX = @{}
+$NicStatistics = Get-NicStatistics
 
 # Loop through network interfaces
 foreach ($NIC in $NetworkInterfacesArray) {
@@ -600,43 +565,58 @@ $RunTimes = [math]::Floor(60 / $CollectEveryXSeconds)
 
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') RunTimes: $RunTimes"}
 
-# Initialise values
-$total_cpuUsage = 0
-$total_diskTime = 0
-
-# Start persistent CPU job
-$cpuJob = Start-Job -ScriptBlock {
-    param($CounterNames, $SampleCount)
-    while ($true) {
-        $cpuCounter = Get-Counter "\$($CounterNames[238])(_Total)\$($CounterNames[6])" -SampleInterval 1 -MaxSamples $SampleCount
-        $cpuAvg = ($cpuCounter.CounterSamples | Select-Object -ExpandProperty CookedValue | Measure-Object -Average).Average
-        Write-Output $cpuAvg
-    }
-} -ArgumentList $CounterNames, $CollectEveryXSeconds
-
-# Start persistent Disk job
-$diskJob = Start-Job -ScriptBlock {
-    param($CounterNames, $SampleCount)
-    while ($true) {
-        $diskCounter = Get-Counter "\$($CounterNames[234])(_Total)\$($CounterNames[200])" -SampleInterval 1 -MaxSamples $SampleCount
-        $diskAvg = ($diskCounter.CounterSamples | Select-Object -ExpandProperty CookedValue | Measure-Object -Average).Average
-        Write-Output $diskAvg
-    }
-} -ArgumentList $CounterNames, $CollectEveryXSeconds
+# Start the CPU and disk time counters
+$cpuCounter = $null
+$cpuSample = $null
+$diskCounter = $null
+$diskSample = $null
+try {
+    $cpuCounter = New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')
+    $cpuSample = $cpuCounter.NextSample()
+} catch {
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU counter error: $($_.Exception.Message)"}
+}
+try {
+    $diskCounter = New-Object System.Diagnostics.PerformanceCounter('PhysicalDisk', '% Disk Time', '_Total')
+    $diskSample = $diskCounter.NextSample()
+} catch {
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Disk counter error: $($_.Exception.Message)"}
+}
+$cpuLast = $cpuSample
+$diskLast = $diskSample
+$cpuPrev = $cpuSample
+$diskPrev = $diskSample
+$cpuFirst = $null
+$diskFirst = $null
 
 # Collect data loop
+$LoopStart = [datetime]::UtcNow
 for ($X = 1; $X -le $RunTimes; $X++) {
     if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Start Loop: $X"}
 
+    # Wait for the next data sample
+    $loopWait = ($LoopStart.AddSeconds($X * $CollectEveryXSeconds) - [datetime]::UtcNow).TotalMilliseconds
+    if ($loopWait -ge 1) {
+        Start-Sleep -Milliseconds $loopWait
+    }
+
     # Retrieve CPU and Disk usage
-    $cpuUsage = Wait-ForJobOutput -Job $cpuJob
-    $diskTime = Wait-ForJobOutput -Job $diskJob
+    $cpuUsage = 0
+    $diskTime = 0
+    try {
+        $cpuNext = $cpuCounter.NextSample()
+        $cpuUsage = Get-CounterValue -First $cpuPrev -Last $cpuNext
+        $cpuPrev = $cpuNext
+    } catch {
+    }
+    try {
+        $diskNext = $diskCounter.NextSample()
+        $diskTime = Get-CounterValue -First $diskPrev -Last $diskNext
+        $diskPrev = $diskNext
+    } catch {
+    }
 
     if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU Usage: $cpuUsage - Disk Time: $diskTime"}
-
-    # Add up the results
-    $total_cpuUsage += [math]::Round($cpuUsage, 2)
-    $total_diskTime += [math]::Round($diskTime, 2)
 
     if ($ConnectionPortsInt.Count -gt 0) {
         $connectionSample = Get-PortConnectionSample -Ports $ConnectionPortsInt
@@ -663,6 +643,22 @@ for ($X = 1; $X -le $RunTimes; $X++) {
         $MM = 0
     }
 
+    # CPU and disk usage are measured between the first and the last data sample of the minute
+    if ($X -eq 1 -or $MM -eq $M) {
+        if ($null -eq $cpuFirst) {
+            $cpuFirst = $cpuPrev
+        } else {
+            $cpuSample = $cpuFirst
+        }
+        if ($null -eq $diskFirst) {
+            $diskFirst = $diskPrev
+        } else {
+            $diskSample = $diskFirst
+        }
+        $cpuLast = $cpuPrev
+        $diskLast = $diskPrev
+    }
+
     # Compare the current minute with the initial minute ($M)
     if ($MM -ne $M) {
         if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Break Loop: $X"}
@@ -670,10 +666,6 @@ for ($X = 1; $X -le $RunTimes; $X++) {
     }
     if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') End Loop: $X"}
 }
-
-# Stop and remove the jobs
-Stop-Job $cpuJob, $diskJob
-Remove-Job $cpuJob, $diskJob
 
 # Get Win32_OperatingSystem
 $Win32_OperatingSystem = Get-CimInstance -ClassName Win32_OperatingSystem
@@ -715,7 +707,7 @@ $uptime = [math]::Round((New-TimeSpan -Start $uptime -End (Get-Date)).TotalSecon
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Uptime: $uptime"}
 
 # Get the CPU information
-$sysInfo = Get-CimInstance -ClassName Win32_Processor
+$sysInfo = Get-CimInstance -ClassName Win32_Processor -Property Name, NumberOfCores, NumberOfLogicalProcessors, CurrentClockSpeed
 
 # Get the CPU model
 $cpuModel = $sysInfo[0].Name
@@ -739,11 +731,11 @@ $cpuFreq = [math]::Round(($sysInfo | Measure-Object -Property CurrentClockSpeed 
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU Frequency: $cpuFreq"}
 
 # Calculate CPU Usage
-$cpuUsage = [math]::Round($total_cpuUsage / $X, 2)
+$cpuUsage = Get-CounterValue -First $cpuSample -Last $cpuLast
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU Usage: $cpuUsage"}
 
 # Get the disk I/O wait time
-$diskTime = [math]::Round($total_diskTime / $X, 2)
+$diskTime = Get-CounterValue -First $diskSample -Last $diskLast
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Disk Time: $diskTime"}
 
 # Get the total RAM
@@ -805,7 +797,26 @@ $disks = Encode-Base64 -InputString $disks
 # Disk Health
 $DH = ""
 if ($CheckDriveHealth -eq "1") {
-    $CheckDriveHealth = Get-PhysicalDisk
+    $driveMediaTypes = @{ 0 = "Unspecified"; 3 = "HDD"; 4 = "SSD"; 5 = "SCM" }
+    $driveMediaTypeDefault = "Unspecified"
+    if ([Environment]::OSVersion.Version.Major -lt 10) {
+        # Names used by older Windows versions
+        $driveMediaTypes = @{ 0 = "UnSpecified"; 3 = "HDD"; 4 = "SSD" }
+        $driveMediaTypeDefault = "UnSpecified"
+    }
+    $driveHealthStatuses = @{ 0 = "Healthy"; 1 = "Warning"; 2 = "Unhealthy"; 5 = "Unknown" }
+    $driveOperationalStatuses = @{
+        1 = "Other"; 2 = "OK"; 3 = "Degraded"; 4 = "Stressed"; 5 = "Predictive Failure"; 6 = "Error"
+        7 = "Non-Recoverable Error"; 8 = "Starting"; 9 = "Stopping"; 10 = "Stopped"; 11 = "In Service"
+        12 = "No Contact"; 13 = "Lost Communication"; 14 = "Aborted"; 15 = "Dormant"
+        16 = "Supporting Entity in Error"; 17 = "Completed"; 18 = "Power Mode"; 19 = "Relocating"
+        53252 = "Failed Media"; 53253 = "Split"; 53254 = "Stale Metadata"; 53255 = "IO Error"
+        53256 = "Unrecognized Metadata"; 53269 = "Removing From Pool"; 53270 = "In Maintenance Mode"
+        53271 = "Updating Firmware"; 53272 = "Device Hardware Error"; 53273 = "Not Usable"
+        53274 = "Transient Error"; 53276 = "Starting Maintenance Mode"; 53277 = "Stopping Maintenance Mode"
+        53285 = "Threshold Exceeded"; 53286 = "Abnormal Latency"
+    }
+    $CheckDriveHealth = Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk
     foreach ($disk in $CheckDriveHealth) {
         $wearLevel = 0
         $powerCycleCount = 0
@@ -816,7 +827,7 @@ if ($CheckDriveHealth -eq "1") {
         $writeErrorsUncorrected = 0
         $temperature = 0
         try {
-            $reliabilityData = Get-StorageReliabilityCounter -PhysicalDisk $disk
+            $reliabilityData = Get-CimAssociatedInstance -InputObject $disk -ResultClassName MSFT_StorageReliabilityCounter
             if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Disk Health: $($disk.DeviceID) - $($reliabilityData.Wear) - $($reliabilityData.PowerCycleCount) - $($reliabilityData.PowerOnHours) - $($reliabilityData.StartStopCycleCount) - $($reliabilityData.WriteErrorsTotal) - $($reliabilityData.WriteErrorsCorrected) - $($reliabilityData.WriteErrorsUncorrected) - $($reliabilityData.Temperature)"}
             if ($reliabilityData) {
                 $wearLevel = $reliabilityData.Wear
@@ -832,7 +843,18 @@ if ($CheckDriveHealth -eq "1") {
             # Ignore any errors for unavailable disks
             if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Disk Health Error: $disk"}
         }
-        $DH += "$($disk.DeviceID),$($disk.MediaType),$($disk.FriendlyName),$($disk.SerialNumber),$($disk.OperationalStatus),$($disk.HealthStatus),$wearLevel,$powerCycleCount,$powerOnHours,$unsafeShutdownCount,$writeErrorsTotal,$writeErrorsCorrected,$writeErrorsUncorrected,$temperature;"
+        $mediaType = Get-DriveStatusName -Names $driveMediaTypes -Code $disk.CimInstanceProperties['MediaType'].Value -DefaultName $driveMediaTypeDefault
+        $healthStatus = Get-DriveStatusName -Names $driveHealthStatuses -Code $disk.CimInstanceProperties['HealthStatus'].Value -DefaultName "Unknown"
+        $operationalStatus = @()
+        foreach ($status in $disk.CimInstanceProperties['OperationalStatus'].Value) {
+            $statusName = Get-DriveStatusName -Names $driveOperationalStatuses -Code $status -DefaultName ""
+            if ($statusName) {
+                $operationalStatus += $statusName
+            } else {
+                $operationalStatus = @("Unknown") + $operationalStatus
+            }
+        }
+        $DH += "$($disk.DeviceId),$mediaType,$($disk.FriendlyName),$($disk.SerialNumber),$operationalStatus,$healthStatus,$wearLevel,$powerCycleCount,$powerOnHours,$unsafeShutdownCount,$writeErrorsTotal,$writeErrorsCorrected,$writeErrorsUncorrected,$temperature;"
     }
     $DH = Encode-Base64 -InputString $DH
 }
@@ -844,6 +866,13 @@ $NICS = ""
 $IPv4 = ""
 $IPv6 = ""
 $tTIMEDIFF = ([datetime]::UtcNow - $START).TotalSeconds
+$NicStatistics = Get-NicStatistics
+$NetIPAddresses = @()
+try {
+    $NetIPAddresses = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetIPAddress -ErrorAction Stop)
+} catch {
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') IP addresses error: $($_.Exception.Message)"}
+}
 # Loop through network interfaces
 foreach ($NIC in $NetworkInterfacesArray) {
     try {
@@ -862,11 +891,11 @@ foreach ($NIC in $NetworkInterfacesArray) {
             $NICS += "$NIC,$RX,$TX;"
 
             # Individual NIC IP addresses
-            $ipv4Addresses = (Get-NetIPAddress -InterfaceAlias $NIC -AddressFamily IPv4 | Where-Object {
-                ($_ -ne $null) -and ($_ -match '^(?!10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)')
+            $ipv4Addresses = ($NetIPAddresses | Where-Object { $_.InterfaceAlias -eq $NIC -and $_.AddressFamily -eq 2 } | Where-Object {
+                ($_ -ne $null) -and ($_.IPAddress -match '^(?!10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)')
             }).IPAddress -join ","
-            if (Get-NetAdapter -Name $NIC -ErrorAction SilentlyContinue) {
-                $ipv6Addresses = (Get-NetIPAddress -InterfaceAlias $NIC -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {
+            if ($NetAdapters | Where-Object { $_.Name -eq $NIC }) {
+                $ipv6Addresses = ($NetIPAddresses | Where-Object { $_.InterfaceAlias -eq $NIC -and $_.AddressFamily -eq 23 } | Where-Object {
                     ($_ -ne $null) -and ($_.IPAddress -notmatch '^(fe80::|fd00::|fc00::)')
                 }).IPAddress -join ","
                 if (!$ipv6Addresses) {
@@ -923,8 +952,9 @@ if (-not [string]::IsNullOrEmpty($CheckServices)) {
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Services: $SRVCS"}
 $SRVCS = Encode-Base64 -InputString $SRVCS
 
-# Wait for Outgoing PING jobs to complete (best effort)
-if ($PingJobs.Count -gt 0) {
+# Outgoing PING
+$OPING = ""
+if ($PingProcesses.Count -gt 0) {
     $pingTimeout = 30
     if ($OutgoingPingsCount -match '^\d+$') {
         $countForTimeout = [int]$OutgoingPingsCount
@@ -932,37 +962,47 @@ if ($PingJobs.Count -gt 0) {
             $pingTimeout = [math]::Min(60, $countForTimeout + 10)
         }
     }
-    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Waiting for PING jobs (timeout ${pingTimeout}s)"}
-    Wait-Job -Job $PingJobs -Timeout $pingTimeout | Out-Null
-    foreach ($job in $PingJobs) {
-        if ($job.State -eq 'Running') {
-            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') PING job $($job.Id) timed out"}
-            Stop-Job -Job $job -Force -ErrorAction SilentlyContinue
-        }
-        Receive-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
-        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# Outgoing PING
-$OPING = ""
-if (-not [string]::IsNullOrEmpty($OutgoingPings)) {
-    $pingFile = Join-Path $ScriptPath 'ping.txt'
-    if (Test-Path $pingFile) {
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Waiting for PING processes (timeout ${pingTimeout}s)"}
+    $pingDeadline = [datetime]::UtcNow.AddSeconds($pingTimeout)
+    $pingJoined = ""
+    foreach ($ping in $PingProcesses) {
         try {
-            $pingLines = Get-Content -Path $pingFile -ErrorAction Stop | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-            if ($pingLines.Count -gt 0) {
-                $pingJoined = $pingLines -join ''
-                $OPING = Encode-Base64 -InputString $pingJoined
+            $pingWait = [int][math]::Max(0, ($pingDeadline - [datetime]::UtcNow).TotalMilliseconds)
+            if (-not $ping.Process.WaitForExit($pingWait)) {
+                if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') PING process $($ping.Process.Id) timed out"}
+                $ping.Process.Kill()
+                continue
             }
+            $pingOutput = $ping.Output.Result -split "`r?`n"
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') PING_OUTPUT:`n$($pingOutput -join "`n")"}
+
+            $packetLoss = $null
+            foreach ($line in $pingOutput) {
+                if ($line -match '\((\d+)%') {
+                    $packetLoss = $matches[1]
+                    break
+                }
+            }
+            if ([string]::IsNullOrEmpty($packetLoss)) {
+                if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Unable to extract packet loss"}
+                continue
+            }
+
+            $avgRtt = 0
+            foreach ($line in $pingOutput) {
+                if ($line -match 'Average\s*=\s*(\d+)ms') {
+                    $avgRtt = [int]$matches[1] * 1000
+                    break
+                }
+            }
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') PACKET_LOSS: $packetLoss - AVG_RTT: $avgRtt"}
+
+            $pingJoined += "$($ping.Name),$($ping.Target),$packetLoss,$avgRtt;"
         } catch {
-            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Failed to read ping.txt: $($_.Exception.Message)"}
-        } finally {
-            Remove-Item -Path $pingFile -Force -ErrorAction SilentlyContinue
+            if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') PING error for $($ping.Name): $($_.Exception.Message)"}
         }
-    } elseif ($DEBUG -eq "1") {
-        Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') ping.txt not found"
     }
+    $OPING = Encode-Base64 -InputString $pingJoined
 }
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') OPING: $OPING"}
 
@@ -1016,7 +1056,11 @@ $Data = [PSCustomObject]@{
 $Data = $Data | ConvertTo-Json
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Data: $Data"}
 
-# Send the data
+# Send the data a few seconds into the next minute
+$postWait = ($START.AddTicks(-($START.Ticks % [TimeSpan]::TicksPerMinute)).AddSeconds(63) - [datetime]::UtcNow).TotalMilliseconds
+if ($postWait -ge 1) {
+    Start-Sleep -Milliseconds $postWait
+}
 $APIURL = "https://sm.hetrixtools.net/win/"
 $Headers = @{}
 $ContentType = 'application/json; charset=utf-8'
