@@ -112,15 +112,55 @@ function Get-CounterValue {
         $Last
     )
 
-    try {
-        $value = [double][System.Diagnostics.CounterSample]::Calculate($First, $Last)
-        if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -lt 0) {
-            return 0
-        }
-        return [math]::Round($value, 2)
-    } catch {
+    if ($null -eq $First -or $null -eq $Last -or $Last.Base -le $First.Base) {
         return 0
     }
+    $value = 100 * ($Last.Value - $First.Value) / ($Last.Base - $First.Base)
+    if ($First.Idle) {
+        $value = 100 - $value
+    }
+    return [math]::Round([math]::Max($value, 0), 2)
+}
+
+# Retrieve the current CPU and disk time counters
+function Get-CounterSamples {
+    $samples = @{}
+    # Counter objects: 238 (Processor), 234 (PhysicalDisk)
+    $counters = @{ 238 = 6; 234 = 200 }
+    $data = [byte[]][Microsoft.Win32.Registry]::PerformanceData.GetValue('238 234')
+    $object = [BitConverter]::ToInt32($data, 24)
+    for ($i = [BitConverter]::ToInt32($data, 28); $i -gt 0; $i--) {
+        $objectIndex = [BitConverter]::ToInt32($data, $object + 12)
+        if ($counters.ContainsKey($objectIndex)) {
+            # Find where the counter and the one after it (its base) are stored
+            $counter = $object + [BitConverter]::ToInt32($data, $object + 8)
+            for ($n = [BitConverter]::ToInt32($data, $object + 32); $n -gt 1; $n--) {
+                if ([BitConverter]::ToInt32($data, $counter + 4) -eq $counters[$objectIndex]) { break }
+                $counter += [BitConverter]::ToInt32($data, $counter)
+            }
+            $valueOffset = [BitConverter]::ToInt32($data, $counter + 36)
+            $baseOffset = [BitConverter]::ToInt32($data, $counter + [BitConverter]::ToInt32($data, $counter) + 36)
+
+            # Find the _Total instance
+            $instance = $object + [BitConverter]::ToInt32($data, $object + 4)
+            for ($n = [BitConverter]::ToInt32($data, $object + 40); $n -gt 0; $n--) {
+                $name = [System.Text.Encoding]::Unicode.GetString($data, $instance + [BitConverter]::ToInt32($data, $instance + 16), [BitConverter]::ToInt32($data, $instance + 20)).TrimEnd([char]0)
+                $block = $instance + [BitConverter]::ToInt32($data, $instance)
+                if ($name -eq '_Total') {
+                    $value = [double][BitConverter]::ToInt64($data, $block + $valueOffset)
+                    if ($objectIndex -eq 238) {
+                        $samples['CPU'] = [pscustomobject]@{ Value = $value; Base = [double][BitConverter]::ToInt64($data, 72); Idle = $true }
+                    } else {
+                        $samples['Disk'] = [pscustomobject]@{ Value = $value; Base = [double][BitConverter]::ToInt64($data, $block + $baseOffset); Idle = $false }
+                    }
+                    break
+                }
+                $instance = $block + [BitConverter]::ToInt32($data, $block)
+            }
+        }
+        $object += [BitConverter]::ToInt32($data, $object)
+    }
+    return $samples
 }
 
 # Get the name of a drive status code
@@ -566,21 +606,14 @@ $RunTimes = [math]::Floor(60 / $CollectEveryXSeconds)
 if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') RunTimes: $RunTimes"}
 
 # Start the CPU and disk time counters
-$cpuCounter = $null
 $cpuSample = $null
-$diskCounter = $null
 $diskSample = $null
 try {
-    $cpuCounter = New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')
-    $cpuSample = $cpuCounter.NextSample()
+    $counterSamples = Get-CounterSamples
+    $cpuSample = $counterSamples['CPU']
+    $diskSample = $counterSamples['Disk']
 } catch {
-    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU counter error: $($_.Exception.Message)"}
-}
-try {
-    $diskCounter = New-Object System.Diagnostics.PerformanceCounter('PhysicalDisk', '% Disk Time', '_Total')
-    $diskSample = $diskCounter.NextSample()
-} catch {
-    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') Disk counter error: $($_.Exception.Message)"}
+    if ($DEBUG -eq "1") {Add-Content -Path $debugLog -Value "$ScriptStartTime-$(Get-Date -Format '[yyyy-MM-dd HH:mm:ss]') CPU and disk counters error: $($_.Exception.Message)"}
 }
 $cpuLast = $cpuSample
 $diskLast = $diskSample
@@ -604,15 +637,15 @@ for ($X = 1; $X -le $RunTimes; $X++) {
     $cpuUsage = 0
     $diskTime = 0
     try {
-        $cpuNext = $cpuCounter.NextSample()
-        $cpuUsage = Get-CounterValue -First $cpuPrev -Last $cpuNext
-        $cpuPrev = $cpuNext
-    } catch {
-    }
-    try {
-        $diskNext = $diskCounter.NextSample()
-        $diskTime = Get-CounterValue -First $diskPrev -Last $diskNext
-        $diskPrev = $diskNext
+        $counterSamples = Get-CounterSamples
+        if ($null -ne $counterSamples['CPU']) {
+            $cpuUsage = Get-CounterValue -First $cpuPrev -Last $counterSamples['CPU']
+            $cpuPrev = $counterSamples['CPU']
+        }
+        if ($null -ne $counterSamples['Disk']) {
+            $diskTime = Get-CounterValue -First $diskPrev -Last $counterSamples['Disk']
+            $diskPrev = $counterSamples['Disk']
+        }
     } catch {
     }
 
